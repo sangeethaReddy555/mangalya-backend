@@ -1,0 +1,72 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Item {
+  id            Int          @id @default(autoincrement())
+  name          String
+  category      String       @default("General")
+  categoryId    Int?
+  subcategoryId Int?
+  price         Float?
+  description   String?
+  imageUrl      String
+  createdAt     DateTime     @default(now())
+  categoryRef   Category?    @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  subcategory   Subcategory? @relation(fields: [subcategoryId], references: [id], onDelete: SetNull)
+}
+
+model Category {
+  id            Int           @id @default(autoincrement())
+  name          String        @unique
+  imageUrl      String?
+  subcategories Subcategory[]
+  items         Item[]
+}
+
+model Subcategory {
+  id         Int      @id @default(autoincrement())
+  name       String
+  categoryId Int
+  category   Category @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+  items      Item[]
+
+  @@unique([categoryId, name])
+}
+
+model AdminAccountRequest {
+  id               Int      @id @default(autoincrement())
+  requesterName    String
+  requestedUsername String
+  email            String
+  reason           String
+  passwordHash     String?
+  createdAt        DateTime @default(now())
+  status           String   @default("pending")
+  decidedAt        DateTime?
+
+  @@index([createdAt])
+}
+
+model AdminAccount {
+  id           Int      @id @default(autoincrement())
+  username     String   @unique
+  email        String?  @unique
+  passwordHash String
+  createdAt    DateTime @default(now())
+}
+
+model AdminAccountRecovery {
+  id         Int       @id @default(autoincrement())
+  email      String    @unique
+  otpHash    String
+  expiresAt  DateTime
+  attempts   Int       @default(0)
+  consumedAt DateTime?
+  createdAt  DateTime  @default(now())
+}
