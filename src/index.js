@@ -2,24 +2,82 @@ import "dotenv/config";
 import express from "express";
 import cors from "cors";
 import jwt from "jsonwebtoken";
-import { createHmac, randomBytes, randomInt, scrypt as scryptCallback, timingSafeEqual } from "node:crypto";
+import ExcelJS from "exceljs";
+import { createHash, createHmac, randomBytes, randomInt, scrypt as scryptCallback, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
 import { PrismaClient } from "@prisma/client";
 
 const prisma = new PrismaClient();
 const app = express();
 const scrypt = promisify(scryptCallback);
+const ACCESS_TOKEN_TTL = "15m";
+const REFRESH_TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const REFRESH_COOKIE = "mangalya_admin_refresh";
+const allowedOrigins = new Set([
+  "http://localhost:5173",
+  "http://127.0.0.1:5173",
+  ...(process.env.FRONTEND_ORIGIN || "").split(",").map((origin) => origin.trim()).filter(Boolean),
+]);
+const cookieSameSite = (process.env.COOKIE_SAME_SITE || (process.env.NODE_ENV === "production" ? "none" : "lax")).toLowerCase();
+if (!["lax", "strict", "none"].includes(cookieSameSite)) {
+  throw new Error("COOKIE_SAME_SITE must be lax, strict, or none");
+}
+const refreshCookieOptions = {
+  httpOnly: true,
+  secure: process.env.NODE_ENV === "production" || cookieSameSite === "none",
+  sameSite: cookieSameSite,
+  path: "/api/admin",
+};
 
-app.use(cors());
-app.use(express.json());
+app.use(cors({
+  origin(origin, callback) {
+    callback(null, !origin || allowedOrigins.has(origin));
+  },
+  credentials: true,
+}));
+app.use(express.json({ limit: "8mb" }));
 
 const asyncHandler = (handler) => (req, res, next) => {
   Promise.resolve(handler(req, res, next)).catch(next);
+};
+const requireTrustedOrigin = (req, res, next) => {
+  const origin = req.get("origin");
+  if (!origin || !allowedOrigins.has(origin)) {
+    return res.status(403).json({ error: "Request origin is not allowed" });
+  }
+  next();
+};
+
+const hashRefreshToken = (token) => createHash("sha256").update(token).digest("hex");
+const readRefreshCookie = (req) => {
+  const cookie = (req.headers.cookie || "").split(";").map((part) => part.trim())
+    .find((part) => part.startsWith(`${REFRESH_COOKIE}=`));
+  return cookie ? cookie.slice(REFRESH_COOKIE.length + 1) : "";
+};
+const clearRefreshCookie = (res) => res.clearCookie(REFRESH_COOKIE, refreshCookieOptions);
+const issueAccessToken = ({ envAdmin, username }) => jwt.sign({
+  role: "admin",
+  type: "access",
+  envAdmin,
+  ...(username ? { username } : {}),
+}, process.env.JWT_SECRET, { expiresIn: ACCESS_TOKEN_TTL });
+const createAdminSession = async (res, { envAdmin, username }) => {
+  const refreshToken = randomBytes(32).toString("base64url");
+  const expiresAt = new Date(Date.now() + REFRESH_TOKEN_TTL_MS);
+  await prisma.adminRefreshSession.create({
+    data: { tokenHash: hashRefreshToken(refreshToken), username, envAdmin, expiresAt },
+  });
+  res.cookie(REFRESH_COOKIE, refreshToken, {
+    ...refreshCookieOptions,
+    maxAge: REFRESH_TOKEN_TTL_MS,
+  });
+  return { token: issueAccessToken({ envAdmin, username }), isEnvAdmin: envAdmin };
 };
 
 const auth = (req, res, next) => {
   try {
     const payload = jwt.verify((req.headers.authorization || "").replace("Bearer ", ""), process.env.JWT_SECRET);
+    if (payload.type !== "access") return res.status(401).json({ error: "Please log in as admin" });
     if (payload.role !== "admin") return res.status(403).json({ error: "Admin access required" });
     req.admin = payload;
     next();
@@ -184,16 +242,13 @@ const verifyPassword = async (password, passwordHash) => {
 };
 
 // Static admin credentials (from .env)
-app.post("/api/admin/login", asyncHandler(async (req, res) => {
+app.post("/api/admin/login", requireTrustedOrigin, asyncHandler(async (req, res) => {
   const { email, username, password } = req.body || {};
   const loginIdentifier = typeof email === "string"
     ? email.trim()
     : typeof username === "string" ? username.trim() : "";
   if (loginIdentifier === process.env.ADMIN_USER && password === process.env.ADMIN_PASS) {
-    return res.json({
-      token: jwt.sign({ role: "admin", envAdmin: true }, process.env.JWT_SECRET, { expiresIn: "12h" }),
-      isEnvAdmin: true,
-    });
+    return res.json(await createAdminSession(res, { envAdmin: true, username: process.env.ADMIN_USER }));
   }
 
   if (loginIdentifier && typeof password === "string") {
@@ -209,13 +264,70 @@ app.post("/api/admin/login", asyncHandler(async (req, res) => {
       ? await findAdminAccountByEmail(loginIdentifier)
       : null);
     if (resolvedAccount && await verifyPassword(password, resolvedAccount.passwordHash)) {
-      return res.json({
-        token: jwt.sign({ role: "admin", envAdmin: false, username: resolvedAccount.username }, process.env.JWT_SECRET, { expiresIn: "12h" }),
-        isEnvAdmin: false,
-      });
+      return res.json(await createAdminSession(res, { envAdmin: false, username: resolvedAccount.username }));
     }
   }
   res.status(401).json({ error: "Wrong username or password" });
+}));
+
+app.post("/api/admin/refresh", requireTrustedOrigin, asyncHandler(async (req, res) => {
+  const token = readRefreshCookie(req);
+  if (!token) return res.status(401).json({ error: "Refresh session is missing or expired" });
+
+  const now = new Date();
+  const session = await prisma.adminRefreshSession.findUnique({
+    where: { tokenHash: hashRefreshToken(token) },
+  });
+  if (!session || session.revokedAt || session.expiresAt <= now) {
+    clearRefreshCookie(res);
+    return res.status(401).json({ error: "Refresh session is missing or expired" });
+  }
+
+  const nextRefreshToken = randomBytes(32).toString("base64url");
+  const nextExpiresAt = new Date(now.getTime() + REFRESH_TOKEN_TTL_MS);
+  const rotated = await prisma.$transaction(async (transaction) => {
+    const updated = await transaction.adminRefreshSession.updateMany({
+      where: {
+        id: session.id,
+        tokenHash: hashRefreshToken(token),
+        revokedAt: null,
+        expiresAt: { gt: now },
+      },
+      data: {
+        tokenHash: hashRefreshToken(nextRefreshToken),
+        expiresAt: nextExpiresAt,
+      },
+    });
+    return updated.count === 1;
+  });
+  if (!rotated) {
+    clearRefreshCookie(res);
+    return res.status(401).json({ error: "Refresh session is missing or expired" });
+  }
+
+  res.cookie(REFRESH_COOKIE, nextRefreshToken, {
+    ...refreshCookieOptions,
+    maxAge: REFRESH_TOKEN_TTL_MS,
+  });
+  res.json({
+    token: issueAccessToken({ envAdmin: session.envAdmin, username: session.username }),
+    isEnvAdmin: session.envAdmin,
+  });
+}));
+
+app.post("/api/admin/logout", requireTrustedOrigin, asyncHandler(async (req, res) => {
+  const token = readRefreshCookie(req);
+  try {
+    if (token) {
+      await prisma.adminRefreshSession.updateMany({
+        where: { tokenHash: hashRefreshToken(token), revokedAt: null },
+        data: { revokedAt: new Date() },
+      });
+    }
+  } finally {
+    clearRefreshCookie(res);
+  }
+  res.json({ ok: true });
 }));
 
 app.post("/api/admin/requests", asyncHandler(async (req, res) => {
@@ -470,6 +582,12 @@ app.post("/api/admin/recovery/verify", asyncHandler(async (req, res) => {
           data: accountData,
         });
       }
+      if (passwordHash) {
+        await transaction.adminRefreshSession.updateMany({
+          where: { username: account.username, revokedAt: null },
+          data: { revokedAt: new Date() },
+        });
+      }
       return true;
     });
   } catch (error) {
@@ -491,6 +609,118 @@ app.get("/api/categories", asyncHandler(async (_, res) => {
     orderBy: { name: "asc" },
   });
   res.json(categories);
+}));
+
+app.get("/api/items/bulk-template", auth, asyncHandler(async (_, res) => {
+  const categories = await prisma.category.findMany({
+    orderBy: { name: "asc" },
+    select: { name: true },
+  });
+  if (!categories.length) return res.status(400).json({ error: "Create a category before downloading the item template" });
+
+  const workbook = new ExcelJS.Workbook();
+  workbook.creator = "Mangalya";
+  const itemsSheet = workbook.addWorksheet("Items", { views: [{ state: "frozen", ySplit: 1 }] });
+  itemsSheet.columns = [
+    { header: "Name", key: "name", width: 32 },
+    { header: "Category", key: "category", width: 28 },
+    { header: "Image URL", key: "imageUrl", width: 60 },
+    { header: "Description", key: "description", width: 50 },
+  ];
+  itemsSheet.getRow(1).font = { bold: true, color: { argb: "FFFFFFFF" } };
+  itemsSheet.getRow(1).fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF5A1426" } };
+  itemsSheet.autoFilter = "A1:D1";
+
+  const categoriesSheet = workbook.addWorksheet("Categories");
+  categoriesSheet.columns = [{ header: "Available categories", key: "name", width: 36 }];
+  categoriesSheet.getRow(1).font = { bold: true };
+  categories.forEach(({ name }) => categoriesSheet.addRow({ name }));
+  workbook.definedNames.add(`'Categories'!$A$2:$A$${categories.length + 1}`, "CategoryOptions");
+  itemsSheet.dataValidations.add("B2:B501", {
+    type: "list",
+    allowBlank: false,
+    formulae: ["CategoryOptions"],
+    showErrorMessage: true,
+    errorTitle: "Choose an existing category",
+    error: "Select a category from the dropdown.",
+  });
+
+  const buffer = await workbook.xlsx.writeBuffer();
+  res.type("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+  res.attachment("mangalya-items-template.xlsx");
+  res.send(Buffer.from(buffer));
+}));
+
+app.post("/api/items/bulk", auth, asyncHandler(async (req, res) => {
+  const rows = req.body?.items;
+  if (!Array.isArray(rows) || rows.length === 0) {
+    return res.status(400).json({ error: "Upload at least one item row" });
+  }
+  if (rows.length > 500) return res.status(413).json({ error: "Upload no more than 500 item rows at a time" });
+
+  const categories = await prisma.category.findMany({ select: { id: true, name: true } });
+  const categoriesByExactName = new Map(categories.map((category) => [category.name.trim(), category]));
+  const categoriesByLowercaseName = new Map();
+  categories.forEach((category) => {
+    const key = category.name.trim().toLowerCase();
+    if (!categoriesByLowercaseName.has(key)) categoriesByLowercaseName.set(key, category);
+  });
+  const failures = [];
+  const validItems = [];
+
+  rows.forEach((value, index) => {
+    const row = value && typeof value === "object" && !Array.isArray(value) ? value : {};
+    const rowNumber = Number.isInteger(row.rowNumber) && row.rowNumber >= 2 ? row.rowNumber : index + 2;
+    const errors = [];
+    const name = typeof row.name === "string" ? row.name.trim() : "";
+    const categoryName = typeof row.category === "string" ? row.category.trim() : "";
+    const imageUrl = typeof row.imageUrl === "string" ? row.imageUrl.trim() : "";
+    const description = typeof row.description === "string" ? row.description.trim() : "";
+    const category = categoriesByExactName.get(categoryName)
+      || categoriesByLowercaseName.get(categoryName.toLowerCase());
+
+    if (!name) errors.push("Item name is required");
+    else if (name.length > 200) errors.push("Item name must be 200 characters or fewer");
+    if (!categoryName) errors.push("Category is required");
+    else if (!category) errors.push(`Category "${categoryName}" does not exist`);
+    if (!imageUrl) {
+      errors.push("Image URL is required");
+    } else {
+      try {
+        const parsedUrl = new URL(imageUrl);
+        if (!["http:", "https:"].includes(parsedUrl.protocol)) errors.push("Image URL must use HTTP or HTTPS");
+      } catch {
+        errors.push("Enter a valid HTTP or HTTPS image URL");
+      }
+      if (imageUrl.length > 2048) errors.push("Image URL must be 2048 characters or fewer");
+    }
+    if (row.description != null && typeof row.description !== "string") {
+      errors.push("Description must be text");
+    } else if (description.length > 2000) {
+      errors.push("Description must be 2000 characters or fewer");
+    }
+
+    if (errors.length) {
+      failures.push({ rowNumber, errors });
+      return;
+    }
+    validItems.push({
+      name,
+      category: category.name,
+      categoryId: category.id,
+      imageUrl,
+      description: description || null,
+    });
+  });
+
+  const result = validItems.length
+    ? await prisma.item.createMany({ data: validItems })
+    : { count: 0 };
+  res.status(201).json({
+    successCount: result.count,
+    failedCount: failures.length,
+    failures,
+  });
 }));
 
 app.post("/api/categories", auth, asyncHandler(async (req, res) => {

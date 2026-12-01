@@ -70,3 +70,16 @@ model AdminAccountRecovery {
   consumedAt DateTime?
   createdAt  DateTime  @default(now())
 }
+
+model AdminRefreshSession {
+  id        Int       @id @default(autoincrement())
+  tokenHash String    @unique
+  username  String?
+  envAdmin  Boolean   @default(false)
+  expiresAt DateTime
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([expiresAt])
+  @@index([username, revokedAt])
+}
